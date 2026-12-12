@@ -1493,7 +1493,9 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 	 * The ADT's LmaxProduct gives it (1600 nits on the M5 Pro).  Only a peak
 	 * above the SDR range gives headroom.
 	 */
-	if (dcp->panel.edr_ceiling && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+	if (dcp->panel.edr_ceiling &&
+	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_13_5)) {
 		u32 peak = panel.lmax_product >> 16;
 
 		if (peak > dcp->brightness.maximum && peak <= 10000) {
@@ -5320,6 +5322,9 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 		break;
 	case DCP_FIRMWARE_V_13_5:
 		iomfb_poweroff_v13_3(dcp);
+		if (dcp->edr_hm)
+			dcp->edr_restart = true;
+		WRITE_ONCE(dcp->v13_edr_color_applied, false);
 		break;
 	case DCP_FIRMWARE_V_14_7_TEMPLATE:
 		iomfb_poweroff_v14_7_0(dcp);
@@ -5711,6 +5716,8 @@ void dcp_poweron(struct platform_device *pdev)
 		break;
 	case DCP_FIRMWARE_V_13_5:
 		iomfb_poweron_v13_3(dcp);
+		if (dcp->output_edr)
+			dcp_v13_panel_color_sync(dcp, true);
 		break;
 	case DCP_FIRMWARE_V_14_7_TEMPLATE:
 		iomfb_poweron_v14_7_0(dcp);

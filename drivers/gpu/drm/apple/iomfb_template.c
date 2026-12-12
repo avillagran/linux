@@ -48,6 +48,69 @@
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), timestamp[6]) == 0x30);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), flags1) == 0x40);
 
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+static_assert(sizeof(struct DCP_FW_NAME(dcp_swap)) == 0x468);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_flags) == 0x2e7);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_nits) == 0x2ec);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_limit) == 0x2f4);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_scale) == 0x2fc);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_headroom) == 0x363);
+
+static void dcp_swap_set_brightness_v13_5(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits)
+{
+	u64 bits = nits ? dcp_binary64_ratio(nits, 1) : 0;
+
+	swap->bl_flags[0] = 1;
+	put_unaligned_le64(bits, &swap->bl_nits);
+}
+
+static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
+				  struct DCP_FW_NAME(dcp_swap) *swap,
+				  bool carries, u32 sdr)
+{
+	u32 peak = READ_ONCE(dcp->panel.peak_nits);
+	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, next, bri;
+	u32 prev_sdr = dcp->edr_sdr;
+	bool restart = dcp->edr_restart;
+
+	dcp->edr_restart = false;
+	if (!dcp->output_edr && !dcp->edr_hm)
+		return;
+	if (!sdr)
+		return;
+	if (dcp->output_edr)
+		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+	if (restart && dcp->output_edr) {
+		cur = DCP_EDR_UNITY;
+		prev_sdr = sdr;
+	}
+	dcp->edr_sdr = sdr;
+	if (cur == target && !carries && !restart && dcp->edr_sent == dcp->output_edr)
+		return;
+
+	next = dcp_edr_next(cur, target, prev_sdr, sdr);
+	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	dcp_swap_set_brightness_v13_5(swap, bri);
+	swap->bl_flags[2] = 1;
+	put_unaligned_le64(dcp_binary64_ratio(DCP_EDR_UNITY, next), &swap->edr_scale);
+	if (dcp->output_edr) {
+		swap->bl_flags[4] = 1;
+		put_unaligned_le64(dcp_binary64_ratio(next, DCP_EDR_UNITY),
+				   &swap->edr_headroom);
+		dcp->edr_sent = true;
+	} else if (dcp->edr_sent) {
+		swap->bl_flags[4] = 1;
+		put_unaligned_le64(dcp_binary64_ratio(1, 1), &swap->edr_headroom);
+		dcp->edr_sent = false;
+	}
+	if (next != target && next != cur) {
+		swap->bl_flags[1] = 1;
+		put_unaligned_le64(dcp_binary64_ratio(bri * 13, 10), &swap->bl_limit);
+	}
+	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
+}
+#endif
+
 /* The queued swap of this instance. */
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 #define DCP_FW_SWAP(dcp) ((dcp)->desktop->swap)
@@ -2382,6 +2445,8 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 	if (dcp_has_panel(dcp)) {
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 		dcp_swap_set_brightness(&swap->swap, 0);
+#elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		dcp_swap_set_brightness_v13_5(&swap->swap, 0);
 #else
 #if !DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		swap->swap.bl_unk = 1;
@@ -3672,9 +3737,15 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 			s32 bl = dcp_ext_backlight_value(dcp);
 
 			if (bl >= 0) {
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+				req->swap.bl_flags[0] = 1;
+				put_unaligned_le64(((u64)0x40 << 56) | ((u64)(u32)bl << 24),
+						   &req->swap.bl_nits);
+#else
 				req->swap.bl_unk = 1;
 				req->swap.bl_value = bl;
 				req->swap.bl_power = 0x40;
+#endif
 			} else {
 				/* DisplayAttributes may still be on their way. */
 				smp_store_release(&dcp->brightness.update, true);
@@ -4815,6 +4886,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							 true);
 			dcp_backlight_presented(dcp, nits);
 		}
+#elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		req->swap.bl_flags[0] = 1;
+		put_unaligned_le64(((u64)0x40 << 56) | ((u64)dcp->brightness.dac << 24),
+				   &req->swap.bl_nits);
+		dcp_backlight_presented(dcp, dcp->brightness.level);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;
@@ -4827,6 +4903,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		dcp->brightness.update = false;
 	}
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	if (dcp_has_panel(dcp) && has_surface) {
+		u32 sdr = dcp->brightness.bl_dev ?
+			  dcp->brightness.level :
+			  READ_ONCE(dcp->brightness.nits);
+
+		dcp_edr_prepare_v13_5(dcp, &req->swap, update_brightness, sdr);
+	}
+#endif
 #endif
 
 	if (crtc_state->color_mgmt_changed) {
@@ -5112,6 +5197,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 /* These sessions program the catalogue's colour ID and tag PQ surfaces. */
 static void iomfb_template_start(struct apple_dcp *dcp)
 {
+	WRITE_ONCE(dcp->v13_edr_color_applied, false);
 	WRITE_ONCE(dcp->iomfb_template_pq, true);
 	dcp_start_signal(dcp, false, dcp_started, NULL);
 }

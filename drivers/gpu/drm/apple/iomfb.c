@@ -3451,6 +3451,260 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
+#define DCP_V13_BLOCK_COLOR_MATRIX	0x32U
+#define DCP_V13_BLOCK_COLOR_CURVE	0x33U
+#define DCP_V13_BLOCK_DATA_SIZE		0x40U
+#define DCP_V13_BLOCK_MAX_DATA		4096U
+#define DCP_V13_BLOCK_VERSION		1U
+#define DCP_V13_CURVE_TYPE_PQ_EOTF	7U
+
+/*
+ * ITU-R BT.2020 (D65) -> ICC XYZ (D50, Bradford chromatic adaptation),
+ * row-major IEEE-754 binary32.  Composed by firmware 13.5 with its inherited
+ * slot-1 XYZ(D50)->Display P3 matrix to yield exact BT.2020->Display P3.
+ */
+static const u32 dcp_v13_bt2020_to_xyz_d50[9] = {
+	0x3f2c6933U, 0x3e29a5b6U, 0x3e000cbeU,
+	0x3e8edeabU, 0x3f2ce360U, 0x3d3ad49dU,
+	0xbafd6cebU, 0x3cf59e98U, 0x3f4bfe67U,
+};
+
+struct dcp_v13_block_args {
+	__le64 task;
+	__le32 block_type;
+	__le32 block_index;
+	__le64 params[8];
+	__le32 param_count;
+} __packed;
+
+struct dcp_v13_get_block_req {
+	struct dcp_v13_block_args args;
+	__le64 data_size;
+} __packed;
+
+struct dcp_v13_get_block_resp {
+	u8 data[DCP_V13_BLOCK_MAX_DATA];
+	__le32 status;
+} __packed;
+
+struct dcp_v13_set_block_req {
+	struct dcp_v13_block_args args;
+	u8 data[DCP_V13_BLOCK_MAX_DATA];
+	__le64 data_size;
+	u8 reserved[16];
+} __packed;
+
+static_assert(sizeof(struct dcp_v13_get_block_req) == 0x5c);
+static_assert(sizeof(struct dcp_v13_get_block_resp) == 0x1004);
+static_assert(sizeof(struct dcp_v13_set_block_req) == 0x106c);
+static_assert(offsetof(struct dcp_v13_set_block_req, data_size) == 0x1054);
+
+static const struct dcp_method_entry dcp_v13_set_block_method = {
+	.name = "iomfbep_set_block",
+	.tag = { 'A', '1', '1', '9' },
+};
+
+static const struct dcp_method_entry dcp_v13_get_block_method = {
+	.name = "iomfbep_get_block",
+	.tag = { 'A', '1', '2', '0' },
+};
+
+struct dcp_v13_block_rpc {
+	struct kref ref;
+	struct completion done;
+	u32 out_len;
+	bool replied;
+	u8 out[];
+};
+
+static void dcp_v13_block_rpc_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct dcp_v13_block_rpc, ref));
+}
+
+static void dcp_v13_block_rpc_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_v13_block_rpc *rpc = cookie;
+
+	if (out) {
+		memcpy(rpc->out, out, rpc->out_len);
+		WRITE_ONCE(rpc->replied, true);
+	}
+	complete(&rpc->done);
+	kref_put(&rpc->ref, dcp_v13_block_rpc_free);
+}
+
+static int dcp_v13_block_call(struct apple_dcp *dcp,
+			      const struct dcp_method_entry *method,
+			      void *in, u32 in_len, void *out, u32 out_len)
+{
+	struct dcp_v13_block_rpc *rpc;
+	int ret = 0;
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing))
+		return -ESHUTDOWN;
+	rpc = kzalloc(struct_size(rpc, out, out_len), GFP_KERNEL);
+	if (!rpc)
+		return -ENOMEM;
+	kref_init(&rpc->ref);
+	init_completion(&rpc->done);
+	rpc->out_len = out_len;
+	kref_get(&rpc->ref);
+
+	dcp_push(dcp, false, method, in_len, out_len, in,
+		 dcp_v13_block_rpc_done, rpc);
+	if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
+		ret = -ETIMEDOUT;
+	else if (!READ_ONCE(rpc->replied))
+		ret = -EIO;
+	else
+		memcpy(out, rpc->out, out_len);
+	kref_put(&rpc->ref, dcp_v13_block_rpc_free);
+	return ret;
+}
+
+static void dcp_v13_fill_block_args(struct dcp_v13_block_args *args,
+				    u32 block_type, u64 slot, u64 mask, u64 layer)
+{
+	args->block_type = cpu_to_le32(block_type);
+	args->params[0] = 0;
+	args->params[1] = cpu_to_le64(slot);
+	if (block_type == DCP_V13_BLOCK_COLOR_MATRIX) {
+		args->params[2] = cpu_to_le64(layer);
+		args->param_count = cpu_to_le32(3);
+	} else {
+		args->params[2] = cpu_to_le64(mask);
+		args->params[3] = cpu_to_le64(layer);
+		args->param_count = cpu_to_le32(4);
+	}
+}
+
+static int dcp_v13_get_block(struct apple_dcp *dcp, u32 block_type,
+			     u64 slot, u64 mask, u64 layer,
+			     u8 out_data[DCP_V13_BLOCK_DATA_SIZE])
+{
+	struct dcp_v13_get_block_req *req;
+	struct dcp_v13_get_block_resp *resp;
+	int ret;
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	resp = kzalloc(sizeof(*resp), GFP_KERNEL);
+	if (!req || !resp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	dcp_v13_fill_block_args(&req->args, block_type, slot, mask, layer);
+	req->data_size = cpu_to_le64(DCP_V13_BLOCK_DATA_SIZE);
+
+	ret = dcp_v13_block_call(dcp, &dcp_v13_get_block_method,
+				 req, sizeof(*req), resp, sizeof(*resp));
+	if (!ret && le32_to_cpu(resp->status))
+		ret = -EREMOTEIO;
+	if (!ret)
+		memcpy(out_data, resp->data, DCP_V13_BLOCK_DATA_SIZE);
+out:
+	kfree(resp);
+	kfree(req);
+	return ret;
+}
+
+static int dcp_v13_set_block(struct apple_dcp *dcp, u32 block_type,
+			     u64 slot, u64 mask, u64 layer,
+			     const u8 data[DCP_V13_BLOCK_DATA_SIZE])
+{
+	struct dcp_v13_set_block_req *req;
+	__le32 status = 0;
+	int ret;
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+	dcp_v13_fill_block_args(&req->args, block_type, slot, mask, layer);
+	memcpy(req->data, data, DCP_V13_BLOCK_DATA_SIZE);
+	req->data_size = cpu_to_le64(DCP_V13_BLOCK_DATA_SIZE);
+
+	ret = dcp_v13_block_call(dcp, &dcp_v13_set_block_method,
+				 req, sizeof(*req), &status, sizeof(status));
+	if (!ret && le32_to_cpu(status))
+		ret = -EREMOTEIO;
+	kfree(req);
+	return ret;
+}
+
+/*
+ * Firmware 13.5 boots with iBoot's Display P3 / sRGB layer-0 degamma curve
+ * (block 0x33 slot 0) and P3->XYZ(D50) matrix (block 0x32 slot 0) active in
+ * ColorManager, which overrides GenPipe's per-surface PQ EOTF and BT.2020 CSC.
+ * Switch layer-0 slot 0 to PQ EOTF + BT.2020->XYZ(D50) while panel EDR is on
+ * and restore the saved SDR blocks when returning to SDR.
+ */
+void dcp_v13_panel_color_sync(struct apple_dcp *dcp, bool edr)
+{
+	u8 buf[DCP_V13_BLOCK_DATA_SIZE];
+	int ret;
+
+	if (!dcp_panel_edr_supported(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return;
+	if (edr == READ_ONCE(dcp->v13_edr_color_applied))
+		return;
+
+	if (edr) {
+		if (!dcp->v13_edr_color_saved) {
+			if (!dcp_v13_get_block(dcp, DCP_V13_BLOCK_COLOR_CURVE,
+					       0, 7, 0, dcp->v13_sdr_curve) &&
+			    get_unaligned_le32(dcp->v13_sdr_curve) == DCP_V13_BLOCK_VERSION &&
+			    get_unaligned_le32(dcp->v13_sdr_curve + 8))
+				dcp->v13_has_sdr_curve = true;
+
+			if (!dcp_v13_get_block(dcp, DCP_V13_BLOCK_COLOR_MATRIX,
+					       0, 0, 0, dcp->v13_sdr_matrix) &&
+			    get_unaligned_le32(dcp->v13_sdr_matrix) == DCP_V13_BLOCK_VERSION)
+				dcp->v13_has_sdr_matrix = true;
+
+			dcp->v13_edr_color_saved = true;
+		}
+
+		if (dcp->v13_has_sdr_curve) {
+			memset(buf, 0, sizeof(buf));
+			put_unaligned_le32(DCP_V13_BLOCK_VERSION, buf);
+			put_unaligned_le32(DCP_V13_CURVE_TYPE_PQ_EOTF, buf + 8);
+			ret = dcp_v13_set_block(dcp, DCP_V13_BLOCK_COLOR_CURVE,
+						0, 7, 0, buf);
+			if (ret)
+				dev_warn(dcp->dev, "v13.5 EDR PQ curve set failed: %d\n", ret);
+		}
+
+		if (dcp->v13_has_sdr_matrix) {
+			unsigned int i;
+
+			memset(buf, 0, sizeof(buf));
+			put_unaligned_le32(DCP_V13_BLOCK_VERSION, buf);
+			for (i = 0; i < ARRAY_SIZE(dcp_v13_bt2020_to_xyz_d50); i++)
+				put_unaligned_le32(dcp_v13_bt2020_to_xyz_d50[i],
+						   buf + 16 + i * 4);
+			ret = dcp_v13_set_block(dcp, DCP_V13_BLOCK_COLOR_MATRIX,
+						0, 0, 0, buf);
+			if (ret)
+				dev_warn(dcp->dev, "v13.5 EDR BT.2020 matrix set failed: %d\n", ret);
+		}
+		WRITE_ONCE(dcp->v13_edr_color_applied, true);
+	} else {
+		if (dcp->v13_has_sdr_curve) {
+			ret = dcp_v13_set_block(dcp, DCP_V13_BLOCK_COLOR_CURVE,
+						0, 7, 0, dcp->v13_sdr_curve);
+			if (ret)
+				dev_warn(dcp->dev, "v13.5 SDR curve restore failed: %d\n", ret);
+		}
+		if (dcp->v13_has_sdr_matrix) {
+			ret = dcp_v13_set_block(dcp, DCP_V13_BLOCK_COLOR_MATRIX,
+						0, 0, 0, dcp->v13_sdr_matrix);
+			if (ret)
+				dev_warn(dcp->dev, "v13.5 SDR matrix restore failed: %d\n", ret);
+		}
+		WRITE_ONCE(dcp->v13_edr_color_applied, false);
+	}
+}
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
 static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			 struct drm_atomic_commit *commit)
@@ -3461,6 +3715,7 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 	edr = dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084 &&
 	      dcp_crtc_bt2020(dcp, crtc, commit);
+	dcp_v13_panel_color_sync(dcp, edr);
 	if (edr == dcp->output_edr)
 		return;
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
@@ -3788,6 +4043,8 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 		break;
 	case DCP_FIRMWARE_V_13_5:
 		ret = iomfb_modeset_v13_3(dcp, crtc_state);
+		if (!ret)
+			dcp_v13_panel_color_sync(dcp, dcp->output_edr);
 		break;
 	case DCP_FIRMWARE_V_14_7_TEMPLATE:
 		ret = iomfb_modeset_v14_7_0(dcp, crtc_state);

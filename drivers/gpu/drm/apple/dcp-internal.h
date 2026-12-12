@@ -938,6 +938,12 @@ struct apple_dcp {
 	bool output_hdr;
 	bool output_edr;
 	bool edr_sent;
+	bool v13_edr_color_saved;
+	bool v13_edr_color_applied;
+	bool v13_has_sdr_curve;
+	bool v13_has_sdr_matrix;
+	u8 v13_sdr_curve[64];
+	u8 v13_sdr_matrix[64];
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
@@ -1472,6 +1478,7 @@ void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *sc
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);
+void dcp_v13_panel_color_sync(struct apple_dcp *dcp, bool edr);
 void dcp_backlight_stop(struct apple_dcp *dcp);
 void dcp_backlight_finish_fade(struct apple_dcp *dcp);
 int dcp_backlight_register(struct apple_dcp *dcp);
@@ -1511,7 +1518,8 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
 

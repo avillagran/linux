@@ -43,7 +43,8 @@ static bool dcpavserv_hdr_class(const char *class)
 		 !strcmp(class, "DCPDPService") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
-		 !strcmp(class, "AppleDCPMCDP2900"));
+		 !strcmp(class, "AppleDCPMCDP2900") ||
+		 !strcmp(class, "AppleDCPPS190"));
 }
 
 static bool dcpavserv_identity(struct apple_epic_service *service, const char *name,
